@@ -1,0 +1,1277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Take — camera motion from a finished shot</title>
+<style>
+  :root {
+    --bg: #121110;
+    --panel: #1b1a17;
+    --panel-2: #22201c;
+    --line: #33302a;
+    --text: #ede8dc;
+    --muted: #a39c8d;
+    --amber: #e8a33d;
+    --red: #d64541;
+    --teal: #4fb3a9;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 0 20px 48px; }
+
+  /* ---- slate header ---- */
+  .clapper {
+    height: 18px;
+    background: repeating-linear-gradient(55deg, #ede8dc 0 26px, #171613 26px 52px);
+    border-bottom: 3px solid #000;
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px 32px;
+    padding: 26px 0 18px;
+  }
+  .title h1 {
+    margin: 0; font-size: 56px; letter-spacing: 0.14em; line-height: 1; font-weight: 800;
+  }
+  .title h1 .dot { color: var(--amber); }
+  .title p { margin: 8px 0 0; color: var(--muted); font-size: 16px; max-width: 520px; }
+  .slate {
+    margin-left: auto; text-align: right; font-family: var(--mono);
+  }
+  .timecode { font-size: 34px; letter-spacing: 0.06em; color: var(--text); }
+  .timecode .rec {
+    display: inline-block; width: 12px; height: 12px; border-radius: 50%;
+    background: #4a463e; margin-right: 10px; vertical-align: baseline;
+  }
+  .timecode.live .rec { background: var(--red); animation: blink 1.1s steps(2, start) infinite; }
+  @keyframes blink { 50% { opacity: 0.25; } }
+  .slate-meta { color: var(--muted); font-size: 12px; letter-spacing: 0.14em; margin-top: 4px; }
+  .slate-meta b { color: var(--text); font-weight: 600; }
+
+  /* ---- layout ---- */
+  .grid {
+    display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 18px; align-items: start;
+  }
+  @media (max-width: 920px) { .grid { grid-template-columns: 1fr; } }
+  .panel {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+    padding: 16px;
+  }
+  .panel h2 {
+    margin: 0 0 12px; font-family: var(--mono); font-size: 12px; font-weight: 600;
+    letter-spacing: 0.22em; color: var(--muted); text-transform: uppercase;
+  }
+  .panel h2 .amber { color: var(--amber); }
+  .panel h2 .teal { color: var(--teal); }
+
+  /* ---- viewport ---- */
+  .viewport {
+    position: relative; background: #000; border: 1px solid var(--line);
+    border-radius: 6px; overflow: hidden;
+  }
+  .viewport canvas, .viewport video {
+    display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #000;
+  }
+  .viewport .drop-hint {
+    position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+    background: rgba(10, 10, 9, 0.78); color: var(--amber);
+    font-family: var(--mono); letter-spacing: 0.2em; font-size: 14px; pointer-events: none;
+  }
+  .viewport.dragging .drop-hint { display: flex; }
+
+  .transport {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px;
+  }
+  button, .file-button {
+    font-family: var(--mono); font-size: 13px; letter-spacing: 0.08em;
+    background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--line); border-radius: 4px;
+    padding: 9px 16px; cursor: pointer; text-transform: uppercase;
+  }
+  button:hover, .file-button:hover { border-color: var(--amber); color: var(--amber); }
+  button.primary { background: var(--amber); border-color: var(--amber); color: #1b1508; font-weight: 700; }
+  button.primary:hover { background: #f2b45c; color: #1b1508; }
+  button:disabled { opacity: 0.4; cursor: default; }
+  button:disabled:hover { border-color: var(--line); color: var(--text); }
+  button.primary:disabled:hover { background: var(--amber); color: #1b1508; }
+  .file-button input { display: none; }
+  .status {
+    font-family: var(--mono); font-size: 12.5px; color: var(--muted); margin-top: 12px;
+    min-height: 18px; letter-spacing: 0.04em;
+  }
+  .status b { color: var(--amber); font-weight: 600; }
+  .progress {
+    height: 4px; background: var(--panel-2); border-radius: 2px; margin-top: 8px; overflow: hidden;
+    visibility: hidden;
+  }
+  .progress.active { visibility: visible; }
+  .progress div { height: 100%; width: 0; background: var(--amber); transition: width 0.15s linear; }
+
+  .sliders { display: flex; flex-wrap: wrap; gap: 14px 36px; margin-top: 16px; }
+  .slider label {
+    display: block; font-family: var(--mono); font-size: 11px; letter-spacing: 0.18em;
+    color: var(--muted); text-transform: uppercase; margin-bottom: 6px;
+  }
+  .slider label output { color: var(--amber); }
+  input[type="range"] { width: 200px; accent-color: var(--amber); }
+
+  /* ---- sidebar ---- */
+  .side { display: flex; flex-direction: column; gap: 18px; }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 12px; }
+  .stat .value { font-family: var(--mono); font-size: 24px; line-height: 1.1; }
+  .stat .value small { font-size: 12px; color: var(--muted); }
+  .stat .label {
+    font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.16em;
+    color: var(--muted); text-transform: uppercase; margin-top: 3px;
+  }
+  .stat.wide { grid-column: 1 / -1; }
+  #xyCanvas, #applyCanvas { display: block; width: 100%; height: auto; background: #141311; border-radius: 4px; }
+  .export-row { display: flex; gap: 10px; }
+  .export-row button { flex: 1; }
+  .fineprint { color: var(--muted); font-size: 12.5px; margin: 10px 0 0; }
+
+  /* ---- graph + footer ---- */
+  .graph-panel { margin-top: 18px; }
+  #graphCanvas { display: block; width: 100%; height: auto; }
+  .legend { font-family: var(--mono); font-size: 11.5px; color: var(--muted); letter-spacing: 0.08em; }
+  .legend .swatch { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin: 0 6px 2px 14px; }
+  .legend .swatch:first-child { margin-left: 0; }
+  footer {
+    margin-top: 26px; padding-top: 20px; border-top: 1px solid var(--line);
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 20px;
+    color: var(--muted); font-size: 14px;
+  }
+  footer h3 {
+    margin: 0 0 6px; font-family: var(--mono); font-size: 11px; letter-spacing: 0.22em;
+    color: var(--text); text-transform: uppercase; font-weight: 600;
+  }
+  footer p { margin: 0; }
+  footer code { font-family: var(--mono); font-size: 12.5px; color: var(--amber); }
+  .credit { margin-top: 22px; font-family: var(--mono); font-size: 11.5px; color: var(--muted); letter-spacing: 0.14em; }
+</style>
+</head>
+<body>
+<div class="clapper"></div>
+<div class="wrap">
+  <header>
+    <div class="title">
+      <h1>TAKE<span class="dot">.</span></h1>
+      <p>Drop in a finished shot. Take extracts the camera move — pan, tilt,
+         handheld shake, drift — as a path you can apply in Blender, Three.js
+         or your motion graphics.</p>
+    </div>
+    <div class="slate">
+      <div class="timecode" id="timecode"><span class="rec"></span>00:00:00:00</div>
+      <div class="slate-meta">
+        PROD. <b>TAKE</b> &nbsp; SCENE <b>01</b> &nbsp; CAM <b>A</b> &nbsp;
+        <b id="slateFps">24 FPS</b> &nbsp; <b>35MM</b>
+      </div>
+    </div>
+  </header>
+
+  <div class="grid">
+    <section class="panel">
+      <h2 id="viewportLabel">Monitor — synthetic shot, known camera path</h2>
+      <div class="viewport" id="viewport">
+        <canvas id="viewCanvas" width="960" height="540"></canvas>
+        <video id="videoEl" playsinline muted loop style="display:none"></video>
+        <div class="drop-hint">DROP VIDEO TO ANALYSE</div>
+      </div>
+      <div class="transport">
+        <button id="playBtn" type="button">Pause</button>
+        <button id="analyseBtn" class="primary" type="button">Analyse shot</button>
+        <label class="file-button">Upload video<input id="fileInput" type="file" accept="video/*"></label>
+        <button id="syntheticBtn" type="button" style="display:none">Synthetic shot</button>
+        <button id="cancelBtn" type="button" style="display:none">Cancel</button>
+      </div>
+      <div class="status" id="status">Rolling…</div>
+      <div class="progress" id="progress"><div id="progressBar"></div></div>
+      <div class="sliders" id="sliders">
+        <div class="slider">
+          <label for="shakeRange">Handheld <output id="shakeOut">100%</output></label>
+          <input id="shakeRange" type="range" min="0" max="200" value="100">
+        </div>
+        <div class="slider">
+          <label for="panRange">Pan <output id="panOut">180 px</output></label>
+          <input id="panRange" type="range" min="0" max="320" value="180">
+        </div>
+      </div>
+    </section>
+
+    <aside class="side">
+      <section class="panel">
+        <h2>Camera report</h2>
+        <div class="stats">
+          <div class="stat"><div class="value" id="statShake">—</div><div class="label">Shake amplitude (RMS)</div></div>
+          <div class="stat"><div class="value" id="statSmooth">—</div><div class="label">Smoothness / 100</div></div>
+          <div class="stat"><div class="value" id="statDrift">—</div><div class="label">Drift, start to end</div></div>
+          <div class="stat"><div class="value" id="statConf">—</div><div class="label">Mean track confidence</div></div>
+          <div class="stat"><div class="value" id="statPan">—</div><div class="label">Pan range</div></div>
+          <div class="stat"><div class="value" id="statTilt">—</div><div class="label">Tilt range</div></div>
+          <div class="stat wide"><div class="value" id="statError">—</div><div class="label" id="statErrorLabel">Error vs ground truth (RMS)</div></div>
+        </div>
+        <p class="fineprint" id="statMeta">Pixels are at the shot's reference width.
+          Degrees assume a 54° horizontal field of view (35&nbsp;mm).</p>
+      </section>
+
+      <section class="panel">
+        <h2>Path, top-down</h2>
+        <canvas id="xyCanvas" width="576" height="360"></canvas>
+      </section>
+
+      <section class="panel">
+        <h2>Apply — title card</h2>
+        <canvas id="applyCanvas" width="576" height="324"></canvas>
+        <p class="fineprint">The extracted move, replayed on a title. This is what
+          the exported path does to anything you parent to it.</p>
+      </section>
+
+      <section class="panel">
+        <h2>Export camera path</h2>
+        <div class="export-row">
+          <button id="exportJson" type="button" disabled>JSON</button>
+          <button id="exportCsv" type="button" disabled>CSV</button>
+        </div>
+        <p class="fineprint">One point per frame: <span style="font-family:var(--mono)">t, x, y,
+          dx, dy, pan°, tilt°, confidence</span>. Keyframe a camera or a null
+          object from it.</p>
+      </section>
+    </aside>
+  </div>
+
+  <section class="panel graph-panel">
+    <h2>Trajectory — camera position over time</h2>
+    <canvas id="graphCanvas" width="1240" height="340"></canvas>
+    <div class="legend">
+      <span class="swatch" style="background:var(--amber)"></span>X — pan
+      <span class="swatch" style="background:var(--teal)"></span>Y — tilt
+      <span class="swatch" style="background:repeating-linear-gradient(90deg,#8a8578 0 5px,transparent 5px 10px)"></span>ground truth (synthetic shot)
+    </div>
+  </section>
+
+  <footer>
+    <div>
+      <h3>How it tracks</h3>
+      <p>Each frame is downscaled and split into blocks. Every block is searched
+         in the next frame by sum of absolute differences; the median block
+         motion is the camera move, so the walking subject and passing pillars
+         get outvoted by the background. A sub-pixel pass refines the offset
+         before it is accumulated into the path.</p>
+    </div>
+    <div>
+      <h3>Honest limits</h3>
+      <p>Take recovers the dominant background translation. Roll, zoom and
+         parallax are approximated as pan and tilt, and a hard cut or whip pan
+         will break the track — those frames come back with low confidence and
+         are held rather than invented. Check the confidence column before you
+         trust a frame.</p>
+    </div>
+    <div>
+      <h3>Use the path</h3>
+      <p>Import the JSON and keyframe <code>panDeg</code> / <code>tiltDeg</code> onto a
+         camera, or offset a layer by <code>x</code> / <code>y</code> pixels. The wobble
+         you shot on the day becomes the wobble in the render — same take,
+         new scene.</p>
+    </div>
+  </footer>
+  <div class="credit">TAKE — A CAMERA-MOTION TOOL BY ZABIR HOSSAIN</div>
+</div>
+
+<script type="module">
+import { estimateMotion, pathToCSV, pathStats } from './src/take.js';
+
+/* ============================== constants ============================== */
+
+const FPS = 24;                 // synthetic shot frame rate
+const DURATION = 8;             // seconds
+const FRAMES = FPS * DURATION;
+const VIEW_W = 960, VIEW_H = 540;
+const ANALYSIS_W = 320;         // frames are tracked at this width
+const FOV_DEG = 54;             // assumed horizontal field of view
+const LOW_CONFIDENCE = 0.12;    // below this, hold position instead of jumping
+
+const $ = (id) => document.getElementById(id);
+const viewCanvas = $('viewCanvas'), viewCtx = viewCanvas.getContext('2d');
+const videoEl = $('videoEl');
+
+const shotCanvas = document.createElement('canvas');   // clean shot, no guides
+shotCanvas.width = VIEW_W; shotCanvas.height = VIEW_H;
+const shotCtx = shotCanvas.getContext('2d');
+const analysisCanvas = document.createElement('canvas');
+const analysisCtx = analysisCanvas.getContext('2d', { willReadFrequently: true });
+
+const state = {
+  mode: 'synthetic',            // 'synthetic' | 'upload'
+  playing: true,
+  playOffset: 0,                // synthetic playhead at last (re)start
+  playStartedAt: performance.now(),
+  analysing: false,
+  cancelRequested: false,
+  path: [],                     // [{t,x,y,dx,dy,confidence}] camera px, ref width
+  truth: [],                    // ground truth for the synthetic shot
+  stats: null,
+  sourceName: 'synthetic shot',
+  refWidth: VIEW_W,
+  refHeight: VIEW_H,
+  pathFps: FPS,
+  pathDuration: DURATION,
+  meanConfidence: 0,
+  lowConfidenceFrames: 0,
+  rmsError: null,
+};
+const params = { shake: 1, pan: 180 };
+
+/* ============================ synthetic shot =========================== */
+/* A tracking shot along a brick wall at dusk. The camera path is known    */
+/* exactly, which is what makes the error readout below honest.            */
+
+function hash1(n) {
+  const s = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+  return s - Math.floor(s);
+}
+function hash2(x, y) { return hash1(x * 57.31 + y * 131.7); }
+function valueNoise(t, seed) {
+  const i = Math.floor(t), f = t - i, u = f * f * (3 - 2 * f);
+  return (hash1(i + seed) * (1 - u) + hash1(i + 1 + seed) * u) * 2 - 1;
+}
+
+function cameraAt(t) {
+  const u = Math.min(1, Math.max(0, t / DURATION));
+  const ease = u * u * (3 - 2 * u);
+  const s = params.shake;
+  const shakeX = s * (
+    3.2 * Math.sin(2 * Math.PI * 0.7 * t) +
+    1.8 * Math.sin(2 * Math.PI * 1.7 * t + 1.3) +
+    0.7 * Math.sin(2 * Math.PI * 3.1 * t + 4.0) +
+    1.6 * valueNoise(t * 2.2, 11)
+  );
+  const shakeY = s * (
+    2.4 * Math.sin(2 * Math.PI * 0.9 * t + 2.0) +
+    1.2 * Math.sin(2 * Math.PI * 2.3 * t) +
+    0.5 * Math.sin(2 * Math.PI * 3.7 * t + 1.0) +
+    1.3 * valueNoise(t * 2.6, 47)
+  );
+  return {
+    x: -params.pan / 2 + params.pan * ease + shakeX,
+    y: -9 + 18 * ease + shakeY,
+    roll: 0.35 * s * Math.sin(2 * Math.PI * 0.5 * t + 1.0),   // degrees
+    zoom: 1.03 + 0.008 * Math.sin(2 * Math.PI * 0.4 * t),     // lens breathing
+  };
+}
+
+const POSTERS = [
+  { x: 60,  y: 210, w: 118, h: 168, bg: '#c8bfa8', ink: '#26221c', accent: '#b3402f', title: 'NOIR', sub: 'FESTIVAL 24' },
+  { x: 470, y: 196, w: 104, h: 150, bg: '#2e4a48', ink: '#e6ddc8', accent: '#e8a33d', title: 'TAKE', sub: 'ONE MORE' },
+  { x: 760, y: 224, w: 128, h: 176, bg: '#b3402f', ink: '#f2e7d3', accent: '#26221c', title: 'CAFÉ', sub: 'OPEN LATE' },
+  { x: 1120, y: 204, w: 110, h: 158, bg: '#d8cfb8', ink: '#2c2c34', accent: '#2e4a48', title: '24', sub: 'FRAMES / SEC' },
+];
+const WINDOWS = [
+  { x: -90, lit: true }, { x: 250, lit: false }, { x: 620, lit: true },
+  { x: 960, lit: false }, { x: 1300, lit: true },
+];
+
+function drawScene(ctx, cam, t) {
+  ctx.fillStyle = '#1d2126';
+  ctx.fillRect(-90, -90, VIEW_W + 180, VIEW_H + 180);
+
+  ctx.save();
+  ctx.translate(VIEW_W / 2, VIEW_H / 2);
+  ctx.rotate((cam.roll * Math.PI) / 180);
+  ctx.scale(cam.zoom, cam.zoom);
+  ctx.translate(-VIEW_W / 2, -VIEW_H / 2);
+
+  // Sky and rooftops (parallax 0.3)
+  let ox = cam.x * 0.3, oy = cam.y * 0.3;
+  ctx.fillStyle = '#232a31';
+  ctx.fillRect(-90, -90, VIEW_W + 180, 175);
+  ctx.fillStyle = '#e8e2d0';
+  ctx.beginPath(); ctx.arc(820 - ox, 52 - oy, 17, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#171b1f';
+  for (let i = -1; i < 9; i++) {
+    const wx = i * 190 + hash1(i * 3.7) * 60;
+    const h = 34 + hash1(i * 9.1) * 42;
+    ctx.fillRect(wx - ox, 86 - h - oy, 170, h + 4);
+    if (hash1(i * 5.3) > 0.55) ctx.fillRect(wx + 70 - ox, 52 - h - oy, 4, 36); // antenna
+  }
+
+  // Brick wall (the tracked plane, parallax 1)
+  ox = cam.x; oy = cam.y;
+  const wallTop = 82, wallBottom = 456;
+  ctx.fillStyle = '#4a3f36';
+  ctx.fillRect(-90, wallTop - oy, VIEW_W + 180, wallBottom - wallTop);
+  const brickW = 78, brickH = 26;
+  const firstRow = Math.floor((wallTop) / brickH);
+  for (let row = firstRow; row * brickH < wallBottom; row++) {
+    const wy = row * brickH;
+    const offset = row % 2 ? brickW / 2 : 0;
+    const firstCol = Math.floor((ox - 100 - offset) / brickW);
+    for (let col = firstCol; col * brickW + offset < ox + VIEW_W + 100; col++) {
+      const wx = col * brickW + offset;
+      const tint = hash2(col, row);
+      ctx.fillStyle = tint > 0.82 ? '#57493c' : tint > 0.4 ? '#4e4238' : '#463b32';
+      ctx.fillRect(wx - ox + 1, Math.max(wy, wallTop) - oy + 1, brickW - 2, brickH - 2);
+    }
+  }
+  // Grime and speckle so flat stretches still carry texture
+  for (let cy = 0; cy < 8; cy++) {
+    const firstCx = Math.floor((ox - 90) / 54);
+    for (let cx = firstCx; cx * 54 < ox + VIEW_W + 90; cx++) {
+      const h = hash2(cx * 3 + 1, cy * 7 + 2);
+      const sx = cx * 54 + h * 40 - ox;
+      const sy = wallTop + 14 + cy * 46 + hash2(cx, cy * 3) * 30 - oy;
+      ctx.fillStyle = h > 0.5 ? 'rgba(0,0,0,0.20)' : 'rgba(255,240,210,0.07)';
+      ctx.beginPath(); ctx.arc(sx, sy, 2 + h * 7, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  ctx.fillStyle = '#2e2822';
+  ctx.fillRect(-90, wallTop - 8 - oy, VIEW_W + 180, 10);        // cornice
+  ctx.fillRect(-90, wallBottom - 4 - oy, VIEW_W + 180, 8);      // skirting
+
+  // Windows
+  for (const win of WINDOWS) {
+    const x = win.x - ox, y = 118 - oy, w = 124, h = 176;
+    ctx.fillStyle = '#241f1a'; ctx.fillRect(x - 6, y - 6, w + 12, h + 12);
+    ctx.fillStyle = win.lit ? '#c98d3e' : '#31383f'; ctx.fillRect(x, y, w, h);
+    if (win.lit) {
+      ctx.fillStyle = 'rgba(255,205,120,0.55)';
+      ctx.fillRect(x + 8, y + 10, w - 16, h * 0.42);
+      ctx.fillStyle = 'rgba(60,35,15,0.8)';
+      ctx.fillRect(x + 16, y + h * 0.58, 26, h * 0.42);        // plant pot silhouette
+      ctx.beginPath(); ctx.arc(x + 29, y + h * 0.55, 17, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = '#241f1a';
+    ctx.fillRect(x + w / 2 - 3, y, 6, h);
+    ctx.fillRect(x, y + h / 2 - 3, w, 6);
+    ctx.fillRect(x - 10, y + h + 6, w + 20, 8);                  // sill
+  }
+
+  // Posters
+  for (const p of POSTERS) {
+    const x = p.x - ox, y = p.y - oy;
+    ctx.save();
+    ctx.translate(x + p.w / 2, y + p.h / 2);
+    ctx.rotate((hash1(p.x) - 0.5) * 0.035);
+    ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(-p.w / 2 + 4, -p.h / 2 + 5, p.w, p.h);
+    ctx.fillStyle = p.bg; ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
+    ctx.fillStyle = p.accent;
+    ctx.beginPath(); ctx.arc(0, -p.h * 0.18, p.w * 0.26, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = p.ink;
+    ctx.textAlign = 'center';
+    ctx.font = `800 ${Math.round(p.w * 0.30)}px -apple-system, Helvetica, Arial, sans-serif`;
+    ctx.fillText(p.title, 0, p.h * 0.24);
+    ctx.font = `600 ${Math.round(p.w * 0.105)}px ui-monospace, monospace`;
+    ctx.fillText(p.sub, 0, p.h * 0.38);
+    ctx.fillRect(-p.w * 0.32, p.h * 0.44, p.w * 0.64, 3);
+    ctx.restore();
+  }
+
+  // Painted sign and arrow
+  ctx.fillStyle = '#e6ddc8';
+  ctx.font = '800 44px ui-monospace, monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText('CAFÉ NOIR →', 330 - ox, 168 - oy);
+  ctx.font = '600 17px ui-monospace, monospace';
+  ctx.fillStyle = '#b8ab90';
+  ctx.fillText('EST. 1962 · NO PHONES · CASH ONLY', 332 - ox, 194 - oy);
+
+  // Pipes and conduit
+  ctx.fillStyle = '#2b2620';
+  ctx.fillRect(212 - ox, wallTop - oy, 13, wallBottom - wallTop);
+  ctx.fillRect(862 - ox, wallTop - oy, 13, wallBottom - wallTop);
+  ctx.fillRect(-90, 404 - oy, VIEW_W + 180, 7);
+  ctx.fillStyle = 'rgba(255,220,170,0.16)';
+  ctx.fillRect(215 - ox, wallTop - oy, 3, wallBottom - wallTop);
+  ctx.fillRect(865 - ox, wallTop - oy, 3, wallBottom - wallTop);
+
+  // String lights
+  ctx.strokeStyle = 'rgba(10,10,10,0.8)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let wx = -140; wx <= 1560; wx += 20) {
+    const sag = Math.sin(((wx + 140) / 340) * Math.PI) ** 2 * 26;
+    const sx = wx - ox, sy = 96 + sag - oy;
+    wx === -140 ? ctx.moveTo(sx, sy) : ctx.lineTo(sx, sy);
+  }
+  ctx.stroke();
+  for (let wx = -100; wx <= 1520; wx += 86) {
+    const sag = Math.sin(((wx + 140) / 340) * Math.PI) ** 2 * 26;
+    const sx = wx - ox, sy = 100 + sag - oy;
+    const glow = ctx.createRadialGradient(sx, sy, 1, sx, sy, 26);
+    glow.addColorStop(0, 'rgba(255,196,96,0.75)');
+    glow.addColorStop(1, 'rgba(255,196,96,0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(sx, sy, 26, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffd98c';
+    ctx.beginPath(); ctx.arc(sx, sy, 4, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // Pavement (parallax 1.05)
+  ox = cam.x * 1.05; oy = cam.y * 1.05;
+  ctx.fillStyle = '#2c2925';
+  ctx.fillRect(-90, wallBottom - oy, VIEW_W + 180, VIEW_H - wallBottom + 90);
+  ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+  ctx.lineWidth = 3;
+  for (let i = 0; i < 4; i++) {
+    const y = wallBottom + 16 + i * 24 - oy;
+    ctx.beginPath(); ctx.moveTo(-90, y); ctx.lineTo(VIEW_W + 90, y); ctx.stroke();
+  }
+  const firstSlab = Math.floor((ox - 90) / 150);
+  for (let col = firstSlab; col * 150 < ox + VIEW_W + 90; col++) {
+    ctx.beginPath();
+    ctx.moveTo(col * 150 - ox, wallBottom - oy);
+    ctx.lineTo(col * 150 - 26 - ox, VIEW_H + 60);
+    ctx.stroke();
+  }
+  // Puddle catching the light
+  ctx.fillStyle = 'rgba(201,141,62,0.20)';
+  ctx.beginPath(); ctx.ellipse(560 - ox, 512 - oy, 130, 13, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255,215,150,0.30)';
+  ctx.beginPath(); ctx.ellipse(520 - ox, 510 - oy, 52, 5, 0, 0, Math.PI * 2); ctx.fill();
+
+  // The subject: walks through frame, against the pan
+  const subjectX = -60 + t * 118 - cam.x;
+  const groundY = 514 - cam.y;
+  const bob = Math.abs(Math.sin(t * 5.4)) * 5;
+  const hipY = groundY - 78 - bob;
+  ctx.strokeStyle = '#151310';
+  ctx.lineCap = 'round';
+  ctx.lineWidth = 15;
+  for (const phase of [0, Math.PI]) {
+    const swing = Math.sin(t * 5.4 + phase);
+    ctx.beginPath();
+    ctx.moveTo(subjectX, hipY);
+    ctx.lineTo(subjectX + swing * 30, groundY - 38);
+    ctx.lineTo(subjectX + swing * 44, groundY);
+    ctx.stroke();
+  }
+  ctx.fillStyle = '#1c1a16';                                    // coat
+  ctx.beginPath();
+  ctx.moveTo(subjectX - 21, hipY + 26);
+  ctx.lineTo(subjectX - 15, hipY - 52);
+  ctx.lineTo(subjectX + 17, hipY - 52);
+  ctx.lineTo(subjectX + 24, hipY + 26);
+  ctx.closePath(); ctx.fill();
+  ctx.lineWidth = 12;                                           // arms
+  for (const phase of [Math.PI, 0]) {
+    const swing = Math.sin(t * 5.4 + phase);
+    ctx.beginPath();
+    ctx.moveTo(subjectX + 2, hipY - 44);
+    ctx.lineTo(subjectX + 2 + swing * 26, hipY + 8);
+    ctx.stroke();
+  }
+  ctx.fillStyle = '#151310';                                    // head + hat
+  ctx.beginPath(); ctx.arc(subjectX + 3, hipY - 70, 15, 0, Math.PI * 2); ctx.fill();
+  ctx.fillRect(subjectX - 18, hipY - 82, 42, 6);
+  ctx.fillRect(subjectX - 9, hipY - 98, 25, 17);
+  ctx.fillStyle = '#b3402f';                                    // scarf
+  ctx.beginPath();
+  ctx.moveTo(subjectX - 4, hipY - 56);
+  ctx.lineTo(subjectX - 34 - Math.sin(t * 7) * 6, hipY - 40 + Math.cos(t * 6.2) * 5);
+  ctx.lineTo(subjectX - 2, hipY - 38);
+  ctx.closePath(); ctx.fill();
+
+  // Foreground pillars (parallax 1.35) — the tracker must outvote these
+  ox = cam.x * 1.35; oy = cam.y * 1.35;
+  for (const wx of [430, 1120]) {
+    const x = wx - ox;
+    ctx.fillStyle = '#14120f';
+    ctx.fillRect(x, -90 - oy, 78, VIEW_H + 180);
+    ctx.fillStyle = 'rgba(255,214,150,0.20)';
+    ctx.fillRect(x + 74, -90 - oy, 4, VIEW_H + 180);
+  }
+
+  ctx.restore();
+
+  // Vignette — part of the lens, so it is in the analysed frames too
+  const vignette = ctx.createRadialGradient(
+    VIEW_W / 2, VIEW_H / 2, VIEW_H * 0.42, VIEW_W / 2, VIEW_H / 2, VIEW_W * 0.72);
+  vignette.addColorStop(0, 'rgba(0,0,0,0)');
+  vignette.addColorStop(1, 'rgba(0,0,0,0.42)');
+  ctx.fillStyle = vignette;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+}
+
+// Film grain, regenerated per frame index so analysis is repeatable.
+const grainCanvas = document.createElement('canvas');
+grainCanvas.width = grainCanvas.height = 180;
+{
+  const g = grainCanvas.getContext('2d');
+  const img = g.createImageData(180, 180);
+  for (let i = 0; i < img.data.length; i += 4) {
+    const v = Math.random() > 0.5 ? 255 : 0;
+    img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
+    img.data[i + 3] = 26;
+  }
+  g.putImageData(img, 0, 0);
+}
+function renderShot(ctx, cam, t, frameIndex) {
+  drawScene(ctx, cam, t);
+  ctx.save();
+  ctx.globalAlpha = 0.5;
+  const gx = -Math.floor(hash1(frameIndex * 1.7) * 180);
+  const gy = -Math.floor(hash1(frameIndex * 2.9) * 180);
+  for (let y = gy; y < VIEW_H; y += 180) {
+    for (let x = gx; x < VIEW_W; x += 180) ctx.drawImage(grainCanvas, x, y);
+  }
+  ctx.restore();
+}
+
+function drawGuides(ctx, t) {
+  ctx.save();
+  ctx.strokeStyle = 'rgba(237,232,220,0.20)';
+  ctx.lineWidth = 1;
+  for (const fx of [1 / 3, 2 / 3]) {
+    ctx.beginPath(); ctx.moveTo(VIEW_W * fx, 0); ctx.lineTo(VIEW_W * fx, VIEW_H); ctx.stroke();
+  }
+  for (const fy of [1 / 3, 2 / 3]) {
+    ctx.beginPath(); ctx.moveTo(0, VIEW_H * fy); ctx.lineTo(VIEW_W, VIEW_H * fy); ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(214,69,65,0.75)';
+  const cx = VIEW_W / 2, cy = VIEW_H / 2;
+  ctx.beginPath();
+  ctx.moveTo(cx - 16, cy); ctx.lineTo(cx - 5, cy);
+  ctx.moveTo(cx + 5, cy); ctx.lineTo(cx + 16, cy);
+  ctx.moveTo(cx, cy - 16); ctx.lineTo(cx, cy - 5);
+  ctx.moveTo(cx, cy + 5); ctx.lineTo(cx, cy + 16);
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(237,232,220,0.85)';
+  ctx.font = '600 15px ui-monospace, monospace';
+  ctx.textAlign = 'right';
+  ctx.fillText('CAM A · 35MM', VIEW_W - 18, 30);
+  ctx.textAlign = 'left';
+  ctx.fillText('T2.8 · 1/50 · ISO 800', 18, VIEW_H - 18);
+  ctx.restore();
+}
+
+/* ============================== tracking =============================== */
+
+function grabGray(source, width, height) {
+  if (analysisCanvas.width !== width || analysisCanvas.height !== height) {
+    analysisCanvas.width = width;
+    analysisCanvas.height = height;
+  }
+  analysisCtx.drawImage(source, 0, 0, width, height);
+  const rgba = analysisCtx.getImageData(0, 0, width, height).data;
+  const gray = new Float32Array(width * height);
+  for (let i = 0, j = 0; i < gray.length; i++, j += 4) {
+    gray[i] = 0.299 * rgba[j] + 0.587 * rgba[j + 1] + 0.114 * rgba[j + 2];
+  }
+  return gray;
+}
+
+const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+
+function setStatus(html) { $('status').innerHTML = html; }
+function setProgress(fraction) {
+  $('progress').classList.toggle('active', fraction !== null);
+  if (fraction !== null) $('progressBar').style.width = `${Math.round(fraction * 100)}%`;
+}
+function setAnalysingUI(active) {
+  state.analysing = active;
+  $('analyseBtn').disabled = active;
+  $('cancelBtn').style.display = active ? '' : 'none';
+  $('timecode').classList.toggle('live', active || state.playing);
+  if (!active) setProgress(null);
+}
+
+function finishAnalysis() {
+  const path = state.path;
+  state.stats = pathStats(path, { fps: state.pathFps, width: state.refWidth });
+  state.meanConfidence = path.length
+    ? path.reduce((s, p) => s + p.confidence, 0) / path.length : 0;
+  $('exportJson').disabled = path.length < 2;
+  $('exportCsv').disabled = path.length < 2;
+  updateStats();
+  drawGraph(currentTime());
+  drawXY();
+}
+
+function updateStats() {
+  const s = state.stats;
+  if (!s || s.frames < 2) return;
+  const degPerPx = FOV_DEG / state.refWidth;
+  $('statShake').innerHTML = `${s.shakeAmplitude.toFixed(1)} <small>px</small>`;
+  $('statSmooth').textContent = Math.round(s.smoothness);
+  $('statDrift').innerHTML = `${s.drift.toFixed(0)} <small>px</small>`;
+  $('statConf').innerHTML = `${Math.round(state.meanConfidence * 100)}<small>%</small>`;
+  $('statPan').innerHTML = `${(s.rangeX * degPerPx).toFixed(1)}<small>°</small>`;
+  $('statTilt').innerHTML = `${(s.rangeY * degPerPx).toFixed(1)}<small>°</small>`;
+  if (state.rmsError !== null) {
+    $('statError').innerHTML = `${state.rmsError.toFixed(1)} <small>px</small>`;
+    $('statErrorLabel').textContent = 'Error vs ground truth (RMS)';
+  } else {
+    $('statError').innerHTML = `${state.lowConfidenceFrames} <small>/ ${s.frames}</small>`;
+    $('statErrorLabel').textContent = 'Low-confidence frames held';
+  }
+  $('statMeta').textContent =
+    `${state.sourceName} · ${s.frames} frames · ${s.duration.toFixed(1)}s · ` +
+    `reference ${state.refWidth}×${state.refHeight}px · degrees assume ${FOV_DEG}° horizontal FOV.`;
+}
+
+async function analyseSynthetic() {
+  if (state.analysing) return;
+  setAnalysingUI(true);
+  state.cancelRequested = false;
+  state.mode = 'synthetic';
+  state.sourceName = 'synthetic shot';
+  state.refWidth = VIEW_W; state.refHeight = VIEW_H;
+  state.pathFps = FPS; state.pathDuration = DURATION;
+  state.path = []; state.truth = []; state.lowConfidenceFrames = 0;
+  $('slateFps').textContent = `${FPS} FPS`;
+
+  const analysisH = Math.round(ANALYSIS_W * VIEW_H / VIEW_W);
+  const scale = VIEW_W / ANALYSIS_W;
+  const origin = cameraAt(0);
+  let prevGray = null, camX = 0, camY = 0;
+
+  for (let i = 0; i < FRAMES; i++) {
+    if (state.cancelRequested) break;
+    const t = i / FPS;
+    const cam = cameraAt(t);
+    renderShot(shotCtx, cam, t, i);
+    const gray = grabGray(shotCanvas, ANALYSIS_W, analysisH);
+    let dx = 0, dy = 0, confidence = 1;
+    if (prevGray) {
+      const motion = estimateMotion(prevGray, gray, ANALYSIS_W, analysisH);
+      confidence = motion.confidence;
+      if (confidence >= LOW_CONFIDENCE) {
+        dx = -motion.dx * scale;   // content motion -> camera motion
+        dy = -motion.dy * scale;
+      } else {
+        state.lowConfidenceFrames++;
+      }
+      camX += dx; camY += dy;
+    }
+    prevGray = gray;
+    state.path.push({ t, x: camX, y: camY, dx, dy, confidence });
+    state.truth.push({ t, x: cam.x - origin.x, y: cam.y - origin.y });
+
+    if (i % 6 === 0 || i === FRAMES - 1) {
+      viewCtx.drawImage(shotCanvas, 0, 0);
+      drawGuides(viewCtx, t);
+      setTimecode(t, FPS);
+      setProgress(i / FRAMES);
+      setStatus(`Analysing synthetic shot — frame <b>${i + 1}/${FRAMES}</b> · ` +
+        `tracking background blocks at ${ANALYSIS_W}×${analysisH}`);
+      state.stats = pathStats(state.path, { fps: FPS, width: VIEW_W });
+      state.meanConfidence = state.path.reduce((sum, p) => sum + p.confidence, 0) / state.path.length;
+      state.rmsError = rmsError();
+      updateStats(); drawGraph(t); drawXY();
+      await nextFrame();
+    }
+  }
+
+  state.rmsError = rmsError();
+  setAnalysingUI(false);
+  finishAnalysis();
+  if (state.cancelRequested) {
+    setStatus(`Analysis cancelled at frame <b>${state.path.length}/${FRAMES}</b> — partial path kept.`);
+  } else {
+    setStatus(`Done. Recovered path within <b>${state.rmsError.toFixed(1)} px RMS</b> of the ` +
+      `true camera move at ${VIEW_W}px wide. Export it, or upload your own shot.`);
+  }
+  restartPreview();
+}
+
+function rmsError() {
+  if (!state.truth.length || state.path.length !== state.truth.length) return null;
+  let sum = 0;
+  state.path.forEach((p, i) => {
+    sum += (p.x - state.truth[i].x) ** 2 + (p.y - state.truth[i].y) ** 2;
+  });
+  return Math.sqrt(sum / state.path.length);
+}
+
+function seekVideo(t) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => { if (!done) { done = true; resolve(); } };
+    videoEl.addEventListener('seeked', finish, { once: true });
+    videoEl.currentTime = t;
+    setTimeout(finish, 2500);   // best effort: never hang on a stubborn file
+  });
+}
+
+async function analyseUpload(file) {
+  if (state.analysing) return;
+  setAnalysingUI(true);
+  state.cancelRequested = false;
+  setStatus(`Loading <b>${file.name}</b>…`);
+
+  if (!file._reuse) {
+    videoEl.src = URL.createObjectURL(file);
+    try {
+      await new Promise((resolve, reject) => {
+        videoEl.addEventListener('loadedmetadata', resolve, { once: true });
+        videoEl.addEventListener('error', reject, { once: true });
+      });
+    } catch {
+      setAnalysingUI(false);
+      setStatus(`Could not read <b>${file.name}</b> — this browser may not support its codec. ` +
+        'MP4 (H.264) and WebM work best.');
+      return;
+    }
+  }
+  if (!Number.isFinite(videoEl.duration) || videoEl.duration <= 0) {
+    setAnalysingUI(false);
+    setStatus(`Could not determine the duration of <b>${file.name}</b>, so it cannot be sampled frame by frame.`);
+    return;
+  }
+
+  state.mode = 'upload';
+  state.sourceName = file.name;
+  state.refWidth = videoEl.videoWidth || VIEW_W;
+  state.refHeight = videoEl.videoHeight || VIEW_H;
+  state.truth = [];
+  state.rmsError = null;
+  state.lowConfidenceFrames = 0;
+  viewCanvas.style.display = 'none';
+  videoEl.style.display = '';
+  $('syntheticBtn').style.display = '';
+  $('sliders').style.display = 'none';
+  $('viewportLabel').textContent = `Monitor — ${file.name}`;
+
+  const duration = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
+  const sampleFps = duration > 40 ? 8 : 12;
+  const totalFrames = Math.max(2, Math.min(720, Math.floor(duration * sampleFps)));
+  state.pathFps = sampleFps;
+  state.pathDuration = totalFrames / sampleFps;
+  state.path = [];
+  $('slateFps').textContent = `${sampleFps} FPS SAMPLED`;
+
+  const analysisH = Math.max(60, Math.min(360,
+    Math.round(ANALYSIS_W * state.refHeight / state.refWidth)));
+  const scaleX = state.refWidth / ANALYSIS_W;
+  const scaleY = state.refHeight / analysisH;
+  let prevGray = null, camX = 0, camY = 0;
+  videoEl.pause();
+
+  for (let i = 0; i < totalFrames; i++) {
+    if (state.cancelRequested) break;
+    const t = i / sampleFps;
+    await seekVideo(Math.min(t, Math.max(0, duration - 0.05)));
+    const gray = grabGray(videoEl, ANALYSIS_W, analysisH);
+    let dx = 0, dy = 0, confidence = 1;
+    if (prevGray) {
+      const motion = estimateMotion(prevGray, gray, ANALYSIS_W, analysisH);
+      confidence = motion.confidence;
+      if (confidence >= LOW_CONFIDENCE) {
+        dx = -motion.dx * scaleX;
+        dy = -motion.dy * scaleY;
+      } else {
+        state.lowConfidenceFrames++;
+      }
+      camX += dx; camY += dy;
+    }
+    prevGray = gray;
+    state.path.push({ t, x: camX, y: camY, dx, dy, confidence });
+    setTimecode(t, sampleFps);
+    setProgress(i / totalFrames);
+    setStatus(`Analysing <b>${file.name}</b> — frame <b>${i + 1}/${totalFrames}</b> ` +
+      `at ${sampleFps} fps · confidence ${Math.round(confidence * 100)}%`);
+    if (i % 4 === 0 || i === totalFrames - 1) {
+      state.stats = pathStats(state.path, { fps: sampleFps, width: state.refWidth });
+      state.meanConfidence = state.path.reduce((sum, p) => sum + p.confidence, 0) / state.path.length;
+      updateStats(); drawGraph(t); drawXY();
+      await nextFrame();
+    }
+  }
+
+  setAnalysingUI(false);
+  finishAnalysis();
+  await seekVideo(0);
+  state.playing = true;
+  $('playBtn').textContent = 'Pause';
+  videoEl.play().catch(() => {});
+  if (state.cancelRequested) {
+    setStatus(`Analysis cancelled — partial path of <b>${state.path.length} frames</b> kept.`);
+  } else {
+    setStatus(`Done. <b>${state.path.length} frames</b> tracked from ${file.name}` +
+      (state.lowConfidenceFrames
+        ? ` · ${state.lowConfidenceFrames} low-confidence frame(s) held (cuts or whip pans).`
+        : ' · no low-confidence frames.') +
+      ' Export the path below the report.');
+  }
+}
+
+/* =============================== drawing =============================== */
+
+function formatTimecode(t, fps) {
+  const frames = Math.floor(t * fps);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(Math.floor(frames / fps / 3600))}:${pad(Math.floor(frames / fps / 60) % 60)}:` +
+    `${pad(Math.floor(frames / fps) % 60)}:${pad(frames % fps)}`;
+}
+function setTimecode(t, fps) {
+  $('timecode').innerHTML = `<span class="rec"></span>${formatTimecode(t, fps)}`;
+}
+
+function currentTime() {
+  if (state.mode === 'upload') return videoEl.currentTime || 0;
+  if (!state.playing) return state.playOffset % DURATION;
+  return (state.playOffset + (performance.now() - state.playStartedAt) / 1000) % DURATION;
+}
+
+function drawGraph(playheadT) {
+  const canvas = $('graphCanvas'), ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const padL = 58, padR = 20, padT = 24, padB = 36;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#141311';
+  ctx.fillRect(0, 0, W, H);
+
+  const path = state.path;
+  ctx.font = '600 13px ui-monospace, monospace';
+  if (path.length < 2) {
+    ctx.fillStyle = '#a39c8d';
+    ctx.textAlign = 'center';
+    ctx.fillText('NO PATH YET — RUN AN ANALYSIS', W / 2, H / 2);
+    return;
+  }
+  const duration = Math.max(state.pathDuration, path[path.length - 1].t, 0.1);
+  let extent = 20;
+  for (const p of [...path, ...state.truth]) {
+    extent = Math.max(extent, Math.abs(p.x), Math.abs(p.y));
+  }
+  extent *= 1.15;
+  const xOf = (t) => padL + (t / duration) * (W - padL - padR);
+  const yOf = (v) => padT + (1 - (v + extent) / (2 * extent)) * (H - padT - padB);
+
+  // Grid: pick a round px step
+  const steps = [5, 10, 20, 50, 100, 200, 500, 1000];
+  const step = steps.find((s) => extent / s <= 4) || 1000;
+  ctx.textAlign = 'right';
+  for (let v = -Math.floor(extent / step) * step; v <= extent; v += step) {
+    ctx.strokeStyle = v === 0 ? '#4a463e' : '#26241f';
+    ctx.beginPath(); ctx.moveTo(padL, yOf(v)); ctx.lineTo(W - padR, yOf(v)); ctx.stroke();
+    ctx.fillStyle = '#a39c8d';
+    ctx.fillText(`${v}`, padL - 8, yOf(v) + 4);
+  }
+  ctx.textAlign = 'center';
+  const secondStep = duration > 30 ? 10 : duration > 12 ? 5 : 1;
+  for (let t = 0; t <= duration; t += secondStep) {
+    ctx.strokeStyle = '#201e1a';
+    ctx.beginPath(); ctx.moveTo(xOf(t), padT); ctx.lineTo(xOf(t), H - padB); ctx.stroke();
+    ctx.fillStyle = '#a39c8d';
+    ctx.fillText(`${t}s`, xOf(t), H - padB + 20);
+  }
+  ctx.fillStyle = '#a39c8d';
+  ctx.textAlign = 'left';
+  ctx.fillText('px', 8, padT - 8);
+
+  const plot = (points, key, style, width, dashed) => {
+    ctx.strokeStyle = style;
+    ctx.lineWidth = width;
+    ctx.setLineDash(dashed ? [6, 5] : []);
+    ctx.beginPath();
+    points.forEach((p, i) => {
+      const x = xOf(p.t), y = yOf(p[key]);
+      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+  };
+  if (state.truth.length === path.length) {
+    plot(state.truth, 'x', 'rgba(232,163,61,0.45)', 1.5, true);
+    plot(state.truth, 'y', 'rgba(79,179,169,0.45)', 1.5, true);
+  }
+  plot(path, 'x', '#e8a33d', 2.2, false);
+  plot(path, 'y', '#4fb3a9', 2.2, false);
+
+  if (typeof playheadT === 'number' && playheadT <= duration) {
+    ctx.strokeStyle = 'rgba(214,69,65,0.8)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(xOf(playheadT), padT);
+    ctx.lineTo(xOf(playheadT), H - padB);
+    ctx.stroke();
+  }
+}
+
+function drawXY() {
+  const canvas = $('xyCanvas'), ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#141311';
+  ctx.fillRect(0, 0, W, H);
+  const path = state.path;
+  ctx.font = '600 15px ui-monospace, monospace';
+  if (path.length < 2) {
+    ctx.fillStyle = '#a39c8d';
+    ctx.textAlign = 'center';
+    ctx.fillText('NO PATH YET', W / 2, H / 2);
+    return;
+  }
+  let minX = 0, maxX = 0, minY = 0, maxY = 0;
+  for (const p of [...path, ...state.truth]) {
+    minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+  }
+  const pad = 34;
+  const scale = Math.min(
+    (W - pad * 2) / Math.max(10, maxX - minX),
+    (H - pad * 2) / Math.max(10, maxY - minY));
+  const cx = W / 2 - ((minX + maxX) / 2) * scale;
+  const cy = H / 2 - ((minY + maxY) / 2) * scale;
+  const xOf = (v) => cx + v * scale;
+  const yOf = (v) => cy + v * scale;
+
+  ctx.strokeStyle = '#26241f';
+  ctx.beginPath();
+  ctx.moveTo(xOf(0), 10); ctx.lineTo(xOf(0), H - 10);
+  ctx.moveTo(10, yOf(0)); ctx.lineTo(W - 10, yOf(0));
+  ctx.stroke();
+
+  const trace = (points, style, width, dashed) => {
+    ctx.strokeStyle = style;
+    ctx.lineWidth = width;
+    ctx.setLineDash(dashed ? [6, 5] : []);
+    ctx.beginPath();
+    points.forEach((p, i) => {
+      i === 0 ? ctx.moveTo(xOf(p.x), yOf(p.y)) : ctx.lineTo(xOf(p.x), yOf(p.y));
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+  };
+  if (state.truth.length === path.length) trace(state.truth, 'rgba(138,133,120,0.7)', 1.5, true);
+  trace(path, '#e8a33d', 2.4, false);
+
+  const start = path[0], end = path[path.length - 1];
+  ctx.fillStyle = '#ede8dc';
+  ctx.beginPath(); ctx.arc(xOf(start.x), yOf(start.y), 6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#d64541';
+  ctx.beginPath(); ctx.arc(xOf(end.x), yOf(end.y), 6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#a39c8d';
+  ctx.textAlign = 'left';
+  ctx.fillText('START', xOf(start.x) + 12, yOf(start.y) + 5);
+  ctx.fillText('END', xOf(end.x) + 12, yOf(end.y) + 5);
+}
+
+function pathPointAt(t) {
+  const path = state.path;
+  if (path.length < 2) return null;
+  const duration = path[path.length - 1].t;
+  const wrapped = duration > 0 ? t % duration : 0;
+  let lo = 0, hi = path.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    path[mid].t < wrapped ? lo = mid + 1 : hi = mid;
+  }
+  const b = path[lo], a = path[Math.max(0, lo - 1)];
+  const span = b.t - a.t;
+  const f = span > 0 ? (wrapped - a.t) / span : 0;
+  return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f };
+}
+
+function drawApplyCard(t) {
+  const canvas = $('applyCanvas'), ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  ctx.fillStyle = '#191816';
+  ctx.fillRect(0, 0, W, H);
+  const point = pathPointAt(t);
+  const scale = W / state.refWidth;
+  // Content moves opposite the camera.
+  const ox = point ? -point.x * scale : 0;
+  const oy = point ? -point.y * scale : 0;
+
+  ctx.strokeStyle = '#2a2823';
+  ctx.lineWidth = 1;
+  const grid = 48;
+  const gx = ((ox % grid) + grid) % grid;
+  const gy = ((oy % grid) + grid) % grid;
+  for (let x = gx - grid; x < W; x += grid) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+  }
+  for (let y = gy - grid; y < H; y += grid) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+
+  ctx.textAlign = 'center';
+  if (point) {
+    ctx.fillStyle = '#ede8dc';
+    ctx.font = '800 54px -apple-system, Helvetica, Arial, sans-serif';
+    ctx.fillText('YOUR TITLE', W / 2 + ox, H / 2 + oy - 6);
+    ctx.fillStyle = '#e8a33d';
+    ctx.fillRect(W / 2 + ox - 90, H / 2 + oy + 14, 180, 4);
+    ctx.font = '600 17px ui-monospace, monospace';
+    ctx.fillStyle = '#a39c8d';
+    ctx.fillText('SHOT ON THE DAY · MOVED IN POST', W / 2 + ox, H / 2 + oy + 48);
+  } else {
+    ctx.fillStyle = '#a39c8d';
+    ctx.font = '600 16px ui-monospace, monospace';
+    ctx.fillText('RUN AN ANALYSIS TO APPLY THE MOVE', W / 2, H / 2);
+  }
+
+  // Fixed centre mark: the move is visible against it.
+  ctx.strokeStyle = 'rgba(214,69,65,0.85)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(W / 2 - 18, H / 2); ctx.lineTo(W / 2 - 6, H / 2);
+  ctx.moveTo(W / 2 + 6, H / 2); ctx.lineTo(W / 2 + 18, H / 2);
+  ctx.moveTo(W / 2, H / 2 - 18); ctx.lineTo(W / 2, H / 2 - 6);
+  ctx.moveTo(W / 2, H / 2 + 6); ctx.lineTo(W / 2, H / 2 + 18);
+  ctx.stroke();
+}
+
+/* ================================ export =============================== */
+
+function download(filename, text, type) {
+  const blob = new Blob([text], { type });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+
+function exportJSON() {
+  const degPerPx = FOV_DEG / state.refWidth;
+  const round = (v, d = 3) => Math.round(v * 10 ** d) / 10 ** d;
+  const payload = {
+    tool: 'Take',
+    version: 1,
+    source: state.sourceName,
+    fps: state.pathFps,
+    referenceWidth: state.refWidth,
+    referenceHeight: state.refHeight,
+    units: 'pixels from first frame; x right, y down (camera movement)',
+    assumedHorizontalFovDeg: FOV_DEG,
+    stats: Object.fromEntries(
+      Object.entries(state.stats).map(([k, v]) => [k, typeof v === 'number' ? round(v) : v])),
+    points: state.path.map((p) => ({
+      t: round(p.t),
+      x: round(p.x),
+      y: round(p.y),
+      dx: round(p.dx),
+      dy: round(p.dy),
+      panDeg: round(p.x * degPerPx, 4),
+      tiltDeg: round(p.y * degPerPx, 4),
+      confidence: round(p.confidence),
+    })),
+  };
+  download('take-camera-path.json', JSON.stringify(payload, null, 2), 'application/json');
+  setStatus('Exported <b>take-camera-path.json</b> — keyframe panDeg / tiltDeg onto your camera.');
+}
+
+function exportCSV() {
+  download('take-camera-path.csv', pathToCSV(state.path), 'text/csv');
+  setStatus('Exported <b>take-camera-path.csv</b> — one row per frame.');
+}
+
+/* ============================== transport ============================== */
+
+function restartPreview() {
+  state.playOffset = 0;
+  state.playStartedAt = performance.now();
+  state.playing = true;
+  $('playBtn').textContent = 'Pause';
+  $('timecode').classList.add('live');
+}
+
+function showSynthetic() {
+  state.mode = 'synthetic';
+  videoEl.pause();
+  videoEl.style.display = 'none';
+  viewCanvas.style.display = '';
+  $('syntheticBtn').style.display = 'none';
+  $('sliders').style.display = '';
+  $('viewportLabel').textContent = 'Monitor — synthetic shot, known camera path';
+  analyseSynthetic();
+}
+
+$('playBtn').addEventListener('click', () => {
+  if (state.mode === 'upload') {
+    if (videoEl.paused) { videoEl.play().catch(() => {}); state.playing = true; }
+    else { videoEl.pause(); state.playing = false; }
+  } else if (state.playing) {
+    state.playOffset = currentTime();
+    state.playing = false;
+  } else {
+    state.playStartedAt = performance.now();
+    state.playing = true;
+  }
+  $('playBtn').textContent = state.playing ? 'Pause' : 'Play';
+  $('timecode').classList.toggle('live', state.playing || state.analysing);
+});
+
+$('analyseBtn').addEventListener('click', () => {
+  if (state.mode === 'upload' && videoEl.src) {
+    // Re-run on the loaded file without asking for it again.
+    const name = state.sourceName;
+    analyseUpload({ name, _reuse: true }).catch(() => {});
+  } else {
+    analyseSynthetic();
+  }
+});
+$('cancelBtn').addEventListener('click', () => { state.cancelRequested = true; });
+$('syntheticBtn').addEventListener('click', showSynthetic);
+$('fileInput').addEventListener('change', (event) => {
+  const file = event.target.files[0];
+  if (file) analyseUpload(file);
+  event.target.value = '';
+});
+$('exportJson').addEventListener('click', exportJSON);
+$('exportCsv').addEventListener('click', exportCSV);
+
+$('shakeRange').addEventListener('input', (event) => {
+  params.shake = event.target.value / 100;
+  $('shakeOut').textContent = `${event.target.value}%`;
+  if (!state.analysing) setStatus('Handheld changed — <b>Analyse shot</b> to re-track this take.');
+});
+$('panRange').addEventListener('input', (event) => {
+  params.pan = Number(event.target.value);
+  $('panOut').textContent = `${event.target.value} px`;
+  if (!state.analysing) setStatus('Pan changed — <b>Analyse shot</b> to re-track this take.');
+});
+
+const viewport = $('viewport');
+viewport.addEventListener('dragover', (event) => {
+  event.preventDefault();
+  viewport.classList.add('dragging');
+});
+viewport.addEventListener('dragleave', () => viewport.classList.remove('dragging'));
+viewport.addEventListener('drop', (event) => {
+  event.preventDefault();
+  viewport.classList.remove('dragging');
+  const file = event.dataTransfer.files[0];
+  if (file && file.type.startsWith('video/')) analyseUpload(file);
+  else if (file) setStatus(`<b>${file.name}</b> is not a video file.`);
+});
+
+/* ================================ loop ================================= */
+
+let lastGraphDraw = 0;
+function tick(now) {
+  requestAnimationFrame(tick);
+  if (state.analysing) return;
+  const t = currentTime();
+  if (state.mode === 'synthetic') {
+    const frameIndex = Math.floor(t * FPS);
+    renderShot(shotCtx, cameraAt(t), t, frameIndex);
+    viewCtx.drawImage(shotCanvas, 0, 0);
+    drawGuides(viewCtx, t);
+    setTimecode(t, FPS);
+  } else {
+    setTimecode(t, state.pathFps);
+  }
+  drawApplyCard(state.playing ? t : now / 1000);
+  if (now - lastGraphDraw > 120) {
+    lastGraphDraw = now;
+    drawGraph(t);
+  }
+}
+requestAnimationFrame(tick);
+
+// Roll camera: analyse the synthetic shot on load so the report is live.
+analyseSynthetic();
+</script>
+</body>
+</html>

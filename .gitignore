@@ -1,0 +1,12 @@
+node_modules/
+coverage/
+*.log
+.DS_Store
+
+# Local footage and exports — takes are heavy, keep them out of the repo
+*.mp4
+*.mov
+*.mkv
+*.webm
+frames/
+exports/
