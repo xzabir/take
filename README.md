@@ -1,6 +1,10 @@
 # Take
 
-Motion capture for cinematography.
+[![CI](https://github.com/xzabir/take/actions/workflows/ci.yml/badge.svg)](https://github.com/xzabir/take/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+Camera motion capture from a finished shot. No markers, no rig, no
+re-shoot — the move is already in the footage, Take writes it down.
 
 A take has a hand in it. The operator breathes, settles, corrects a
 fraction too late, finds the frame and holds it — almost. That small
@@ -8,162 +12,302 @@ imperfection is most of what separates a shot from a render, and it is
 exactly what gets lost when you rebuild the move by eye with two
 keyframes and an ease curve.
 
-Take reads a shot and writes down how the camera actually moved:
-trajectory, velocity, the little accelerations and recoveries. Then you
-put that path on a camera in Blender, Three.js, or your motion-graphics
-tool of choice, and the CG move inherits the hand of the original.
+Take reads a shot frame by frame and records how the camera actually
+moved: trajectory, roll, push-in, and the handheld tremor in between.
+Put that path on a camera in Blender, Three.js, or After Effects and
+the CG move inherits the hand of the original.
 
-```js
-import { estimateMotion, smoothPath, pathToCSV, pathStats } from './src/take.js';
+**Demo:** https://xzabir.github.io/take/ — drop a clip in, watch the
+path draw itself against the synthetic truth, export JSON, CSV,
+Blender, Three.js, or After Effects. Everything runs locally in the
+page; your footage never leaves the machine.
 
-const path = estimateMotion(frames, { blockSize: 16, searchRadius: 12 });
-const csv = pathToCSV(path);
-console.log(pathStats(path));
+No runtime dependencies. TypeScript, runs in Node and in the browser.
+The estimator lives in [`src/core/`](src/core) — block matching and
+Lucas-Kanade in the open, pooled and medianed — and everything public
+is exported from [`src/index.ts`](src/index.ts).
+
+## Quickstart
+
+Take is not on npm yet. Clone it and import from source (or
+`npm run build` and use `dist/`):
+
+```sh
+git clone https://github.com/xzabir/take.git
+cd take
+npm install
+npm run dev     # the lab, locally
 ```
 
-No dependencies. Plain JavaScript, runs in Node and in the browser.
+Feed it grayscale frames, in order. Getting frames out of a video file
+is your job for now — a `<canvas>` in the browser, ffmpeg on the
+command line, whatever is already in your pipeline. Take starts where
+the pixels are.
 
-## What it measures
+```ts
+import { computeStats, estimateMotion, exportBlender, smoothPath } from './src/index';
 
-Feed it grayscale frames, in order:
+// frames: { width, height, data }[] — data is a Float32Array of
+// width*height grayscale values, 0 (black) to 1 (white), row-major.
+const path = estimateMotion(frames, 24);
 
-```js
-const frame = { width: 320, height: 180, data: Uint8Array /* width * height, 0–255 */ };
+console.log(path.samples[1]);
+// { time: 0.0417, x: 2.0, y: -1.0, rotation: 0.001, scale: 1.0, confidence: 0.97 }
+
+console.log(computeStats(path));
+// { distance, meanVelocity, peakAcceleration, jitterRMS,
+//   dominantFrequency, duration }
+
+const script = exportBlender({
+  ...path,
+  samples: smoothPath(path.samples, 0.4, 0.8),
+});
 ```
 
-Getting frames out of a video file is your job for now — a `<canvas>`
-in the browser, ffmpeg on the command line, whatever is already in your
-pipeline. Take starts where the pixels are.
+Downscale before you track. 320px wide is plenty for a move — the lab
+analyses at 320 and reports pixels at that width. Full-res tracking is
+slower and no more honest; the hand reads the same at 320. Whatever
+width you track at, the path's `width`/`height` say so, because a
+pixel count without its frame size is a number without units.
 
-It returns one entry per frame:
+### Sign convention — read this once
 
-```js
-[
-  { frame: 0, x: 0,   y: 0,   dx: 0, dy: 0 },
-  { frame: 1, x: 2,   y: -1,  dx: 2, dy: -1 },
-  { frame: 2, x: 4.5, y: -1,  dx: 2.5, dy: 0 },
-  // …
-]
-```
+The path is **camera displacement**, relative to frame 0, in pixels of
+the frames you tracked: `+x` is the camera moved right, `+y` is the
+camera moved down (image coordinates), `rotation` is roll in radians,
+positive clockwise as seen by the viewer, and `scale` is the size
+ratio against frame 0 (1 = unchanged, 1.1 = pushed in 10%).
 
-- `dx`, `dy` — how far the picture moved since the previous frame, in
-  pixels. Positive `dx` means the image content shifted right, which
-  means the camera panned left. If you are driving a virtual camera,
-  you usually want the opposite sign; flip it at import (the Blender
-  example shows where).
-- `x`, `y` — the running total: where the frame has drifted to,
-  relative to frame 0. This is the trajectory.
+Image content moves the opposite way — camera right means the picture
+slid left. That negation happens once, inside the tracker.
+`estimateFrameMotion`, the raw per-step unit, is the one exception: it
+reports image-content displacement (`dx`/`dy`), for callers
+accumulating their own path. Negate `dx`/`dy` there; its `rotation`
+is already camera roll.
 
-## How it works, honestly
+## How it works
 
-Block matching. The same unglamorous trick video codecs have used for
-decades, because it works and because you can read every line of it.
+Two estimators, pooled. Neither is trustworthy alone on every shot:
+block matching is blunt but hard to fool, Lucas-Kanade corners are
+precise to a fraction of a pixel but can all sit on the subject.
 
-1. Split a frame into blocks (`blockSize`, 16×16 by default).
-2. For each block, search the neighbourhood (`searchRadius` pixels in
-   every direction) of the next frame for the position that matches
-   best — lowest sum of absolute differences.
-3. Take the median displacement across all blocks. The median is the
-   important part: an actor crossing frame, a passing car, a waving
-   branch — those blocks disagree with the rest and get outvoted. What
-   survives is the movement the whole frame agreed on, which is the
-   camera.
-4. Accumulate frame-to-frame displacements into a path.
+1. Each frame becomes a Gaussian pyramid. Block matching searches
+   coarse-to-fine — a 24px move is a 3px move at the top level — with
+   parabolic sub-pixel refinement, skipping flat blocks (sky, fog, a
+   black frame) that match anywhere.
+2. Shi-Tomasi corners are tracked with pyramidal Lucas-Kanade, seeded
+   with the block estimate when there is one.
+3. Every displacement vector both methods produce goes into one pool.
+   The median decides which vectors are the background — a moving
+   actor is a minority in both methods and gets outvoted twice — and
+   the agreeing vectors are combined, LK weighted double when the two
+   methods agree, because corners are the more precise instrument.
+4. A RANSAC homography over the LK correspondences adds roll and
+   push-in when the corners support it, inside sanity bounds so a
+   degenerate fit cannot bend the path.
+5. Steps accumulate into the path with a per-sample `confidence`:
+   inlier agreement, match quality, and whether the two estimators
+   agreed with each other. A frame with nothing trackable holds the
+   previous position and says so with confidence 0, instead of
+   quietly inventing a move.
 
-That is all of it. There is no model, no training data, nothing to
-download. Which also means the limits below are real limits, not
-fine print.
+No model, no training data, nothing to download. Which also means the
+limits below are real limits, not fine print. The longer version,
+with the failure modes spelled out, is in
+[`docs/method.md`](docs/method.md).
 
-## Output formats
+## Accuracy, honestly
 
-### CSV
+These numbers are from synthetic shots with known ground truth
+(`generateSyntheticShot`), so the truth is not in dispute. Real
+footage adds compression, motion blur, and parallax, and will do
+worse. Anyone quoting you better numbers than these on real footage
+is selling something.
 
-`pathToCSV(path)` gives you the lowest-common-denominator format every
-tool on earth can read:
+- **Integer shifts come back exact.**
+- **Sub-pixel shifts: 0.039px RMS** error per step.
+- **Handheld, 40 frames at 160×90: 0.095px path RMS**, 0.021px per
+  step.
+- **Handheld, 60 frames at 320×240: 0.15px path RMS.**
+- The known weak case is a **steady sub-pixel pan**: a slow constant
+  drift carries a bias of roughly **0.05px per step**, and biases
+  accumulate — that is 3px after a minute at 24fps if it never lets
+  up. Handheld wander, which changes direction, does not accumulate
+  the same way.
 
-```csv
-frame,x,y,dx,dy
-0,0,0,0,0
-1,2,-1,2,-1
-2,4.5,-1,2.5,0
-```
+Errors do not compound much on ordinary takes because each frame is
+measured against its neighbour, not against frame 0 — but they do not
+cancel on principle either, and a long take can wander. Check the
+`confidence` column: a frame the estimator could not read says so
+instead of quietly bending the path.
 
-See [`examples/blender-import.md`](examples/blender-import.md) for
-putting this on a Blender camera. In Three.js it is a few lines: parse
-the rows, set `camera.position.x = -row.x * scale` per frame, done.
+## API
 
-### JSON
+Everything below is exported from `src/index.ts`, with types.
 
-The path is already plain objects, so JSON is `JSON.stringify(path)`.
-Keep it if you want full precision or plan to process the path further;
-use CSV when handing the move to another department.
+### `estimateMotion(frames, fps = 24, opts?) → CameraPath`
 
-## Smoothing, and when not to
+The whole take in one call. `frames` is `Frame[]` — grayscale
+`Float32Array` 0..1, same size throughout (a size change throws
+`RangeError`). An options object may be passed as the second argument
+instead of `fps`. Returns `{ samples, fps, width, height }`, one
+sample per frame; frame 0 is the origin with confidence 1. Empty input
+returns `{ samples: [], fps, width: 0, height: 0 }`.
 
-`smoothPath(path, { window: 5 })` runs a moving average over `x`/`y`
-and recomputes `dx`/`dy` from the result. The input path is not
-modified.
+Options (`TrackerOptions`): `fps`, `searchRadius`, `blockSize`,
+`maxFeatures`, `minConfidence` (steps below it hold position),
+`levels`, `windowSize`, `estimateHomography`, and
+`useLucasKanade` / `useBlockMatch` to run one estimator alone.
 
-Use it to take estimation jitter out of a locked-off or dolly shot.
-Do not use it to "fix" handheld. The tremor is the performance. If you
-smooth a handheld take into a slider move, you have thrown away the
-thing you came for. `pathStats(path)` — frame count, total distance
-travelled, mean and peak per-frame speed, and the bounding box of the
-trajectory — is a quick way to check what kind of move you actually
-captured before deciding.
+### `estimateFrameMotion(prev, curr, opts?) → MotionEstimate`
 
-## v0.1 limits
+One step, for streaming or your own accumulation loop. Returns
+`{ dx, dy, rotation, scale, confidence }` where `dx`/`dy` are
+**image-content** displacement (negate for camera motion), `rotation`
+is camera roll change, and `scale > 1` is a push-in. Nothing
+trackable returns zeros with confidence 0 rather than throwing: a
+black frame mid-take is footage, not an error.
+
+### Path maths
+
+- `smoothPath(samples, amount = 0.5, preserveJitter = 0)` — two-band
+  smoothing. `amount` 0..1 takes the slow wander out;
+  `preserveJitter` 0..1 (or boolean) puts that fraction of the
+  high-frequency tremor back on top. 1 keeps the hand at full strength
+  while the slow move is steadied; 0 removes both. This is the
+  difference between stabilising a shot and embalming it. Inputs are
+  never mutated; rotation is smoothed unwrapped, scale in log space.
+- `computeStats(path | samples) → PathStats` — `distance`,
+  `meanVelocity`, `peakAcceleration`, `jitterRMS` (the tremor with
+  the intended move removed, px), `dominantFrequency` (Hz, 0 when
+  there is no measurable jitter), `duration`.
+- `differentiate(samples)` — velocity/acceleration per sample.
+- `interpolateSample(samples, time)` — the pose at an arbitrary time,
+  shortest-arc rotation, log-space scale.
+- `resamplePath(path | samples, fps)` — onto a uniform grid, final
+  sample always included exactly.
+- `wrapAngle(angle)` — to (−π, π].
+
+### Exporters
+
+Each takes a `CameraPath` and returns a string. Shared options:
+`name`, `scale`, `flipX`, `flipY`, `startFrame`, `precision` — each
+exporter ignores what it cannot use and documents its coordinate
+conversion in its own header.
+
+- `exportJSON(path, { pretty? })` / `parseJSON(text)` — the path as
+  measured, round-trippable. JSON is the archive format.
+- `exportCSV(path, { fps?, includeHeader? })` —
+  `frame,time,x,y,dx,dy,rotation,scale,confidence`, one row per
+  sample.
+- `exportBlender(path, { mode?, focalLengthPx?, basePosition?, … })`
+  — a self-contained Python script for Blender's Scripting workspace.
+  `translate` keys location (`base + (x·scale, 0, −y·scale)`, scale
+  default 0.01 units/px); `rotate` keys pan/tilt through a focal
+  length in pixels. Roll keys in both modes. See
+  [`docs/blender.md`](docs/blender.md).
+- `exportThree(path, { mode?, exportName?, … })` — a TypeScript
+  snippet: keyframe array plus an `applyTakeFrame` helper. No import
+  of three itself.
+- `exportAfterEffects(path, { compWidth?, invert?, … })` — a `.jsx`
+  script keying a null's Position and Rotation. `invert: true` keys
+  the image-content motion instead, for stabilising the footage layer.
+- `downloadText(filename, text, mimeType?)` — hand an export to the
+  browser as a file. Browser-only; throws elsewhere.
+- `exporters` — all of the above as one namespace object.
+
+### Synthetic shots and the estimators underneath
+
+- `generateSyntheticShot({ frames, w, h, path?, seed?, fps?, noise? })`
+  → `{ frames, groundTruth, width, height, fps }`, and
+  `handheldPath(frames, { seed?, amplitude?, driftX?, driftY? })`.
+  This is what the tests measure against; `makeSyntheticShot` is an
+  alias.
+- Block matching: `matchBlocks`, `estimateBlockMotion`,
+  `parabolicOffset`. Lucas-Kanade: `detectFeatures`, `trackFeatures`,
+  `estimateLKMotion` (its options type is exported as
+  `FeatureTrackOptions`, to keep it distinct from the tracker's
+  `TrackOptions`). Homography: `computeHomography`,
+  `estimateHomographyRANSAC`, `homographyMotion`, `applyHomography`,
+  `multiplyHomography`, `invertHomography`, `IDENTITY`,
+  `seededRandom`. Pyramids: `buildPyramid`, `downsample`,
+  `frameToLevel`, `toGrayscale`, `gradients`, `sampleBilinear`,
+  `median`, `clamp`.
+
+[`examples/basic.ts`](examples/basic.ts) is a typed, runnable version
+of the quickstart on a synthetic shot, with the recovery error
+printed. [`examples/blender-import.md`](examples/blender-import.md)
+covers getting a path onto a Blender camera from CSV.
+
+## Limits
 
 Read this before trusting it on a real shot.
 
-- **Translation only.** Pan and tilt, as 2D pixel shift. No rotation,
-  no scale, no dolly-in, no parallax. A push-in will read as mushy
-  near-zero motion, because that is what it looks like to a translator.
-- **Fast moves break it.** If the frame moves further than
-  `searchRadius` between frames — a whip pan, a hard shake — blocks
-  match the wrong thing or nothing. Raise the radius and pay for it in
-  speed, or accept the gap.
 - **Texture is required.** Fog, a blank wall, an out-of-focus
-  background: blocks with nothing in them match anywhere, and the
-  median can only outvote so many.
+  background: flat blocks and absent corners mean nothing to measure,
+  and the frame comes back with confidence 0. That is the estimator
+  being honest. Believe it.
 - **The subject can win.** If most of the frame is one moving thing —
-  a face filling the shot, a tracking shot glued to a car — the median
-  follows the subject, not the camera. Sometimes that is even what you
-  want. Know that it is happening.
-- **Pixels, not metres.** The path is in image space. Turning it into
-  a real-world camera position needs focal length and depth, which
-  Take does not know. Scale by eye at import; a pixel of drift means
-  different things on a 24mm and an 85mm.
-- **Rolling shutter is invisible to it.** Jello stays jello.
+  a face filling the shot, a tracking shot glued to a car — the
+  median follows the subject, not the camera. Sometimes that is even
+  what you want. Know that it is happening.
+- **Parallax is averaged, not modelled.** Near objects move more than
+  far ones; the estimate lands where the texture-weighted majority
+  sits. On a dolly past foreground pillars, expect the path to
+  breathe as pillars enter and leave.
+- **Roll and push-in need corners.** They come from the homography
+  fit, which needs enough agreeing LK tracks; without them the sample
+  reports rotation 0 and scale 1 rather than a guess. Large rolls and
+  zooms also strain the translation estimators underneath.
+- **Fast moves break it.** Beyond the search radius (32px per frame
+  by default at analysis resolution) — a whip pan, a hard shake —
+  matches saturate short of the truth. Track at higher resolution,
+  raise `searchRadius`, or accept the gap; do not trust the number.
+- **Steady sub-pixel pans bias.** Roughly 0.05px/step on a slow
+  constant drift, accumulating over a long take (see Accuracy).
+- **Pixels, not metres.** Turning the path into a real-world camera
+  position needs focal length and depth, which Take does not know.
+  Scale by eye at import; a pixel of drift means different things on a
+  24mm and an 85mm.
+- **Rolling shutter is not modelled.** On a fast pan the top and
+  bottom of frame were exposed at different times, so there is no
+  single true shift — Take reports the pooled estimate of a bent
+  frame. Jello stays jello.
+- **Lens behaviour is not modelled.** Focus breathing reads as scale
+  change, distortion bends straight moves near the edges, and neither
+  is separated from camera motion.
 
 Within those limits — handheld, pans, tilts, locked-off shots with a
-pulse — it is accurate to about a pixel, and the shape of the move,
-which is the part your eye reads, comes through faithfully.
+pulse — the shape of the move, which is the part your eye reads,
+comes through faithfully.
 
 ## Roadmap
 
-- **Rotation and scale.** Fit an affine transform to the block
-  displacement field instead of a single median shift, so roll and
-  push-ins register as themselves.
-- **Feature tracking.** Corners tracked frame to frame for shots where
-  block matching starves — low texture, bigger moves, sub-pixel
-  refinement on the matches that matter.
-- **Lens behaviour.** Focus breathing shows up as a slow scale change
-  locked to focus pulls; estimating it separately from camera scale
-  would let you reproduce — or remove — the breath.
-- **Confidence per frame**, so a bad estimate is flagged in the export
-  instead of quietly bending the path.
-- **Direct video input** in the browser, so the canvas plumbing stops
-  being everyone's first commit.
+- **Direct video input** in the library, so the canvas plumbing stops
+  being everyone's first commit. The lab already does this; the
+  library should too.
+- **Drift anchoring** for long takes: re-anchor against known frames
+  and distribute the discrepancy, instead of letting bias wander.
+- **Rolling-shutter skew**, estimated from how motion varies down the
+  frame and reported alongside the path.
+- **Lens breathing**, separated from camera scale instead of leaking
+  into it.
 
-## Tests
+## Working on Take
 
 ```sh
-node --test
+npm install
+npm run dev        # the lab, locally
+npm test           # synthetic ground truth, no footage fixtures
+npm run typecheck
+npm run lint
+npm run build      # library into dist/
+npm run build:demo # lab page into dist-demo/ (what Pages deploys)
 ```
 
-The tests build synthetic frames with a known shift and check the
-estimate recovers it — no footage required, no fixtures to download.
+The tests build synthetic shots with a known camera path and check
+the estimate recovers it. If you change the estimator, the tests are
+the ground truth; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

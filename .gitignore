@@ -1,12 +1,27 @@
 node_modules/
+dist/
 coverage/
 *.log
 .DS_Store
+Thumbs.db
+*.swp
+*~
 
 # Local footage and exports — takes are heavy, keep them out of the repo
 *.mp4
 *.mov
 *.mkv
 *.webm
+*.avi
+*.m4v
 frames/
 exports/
+*.csv
+!examples/*.csv
+
+# Blender working files from testing imports
+*.blend
+*.blend1
+__pycache__/
+
+dist-demo/
